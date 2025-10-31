@@ -1,6 +1,6 @@
 use color_eyre::Result;
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind};
-use ratatui::layout::{Constraint, Layout, Position};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
@@ -51,6 +51,8 @@ struct App {
     editor_cursor: usize,
     /// Scroll position in editor
     editor_scroll: usize,
+    /// Show a tip about how to send a message
+    show_enter_tip: bool,
 }
 
 impl App {
@@ -63,6 +65,7 @@ impl App {
             editor_buffer: String::new(),
             editor_cursor: 0,
             editor_scroll: 0,
+            show_enter_tip: false,
         }
     }
 
@@ -89,44 +92,18 @@ impl App {
                         continue;
                     }
 
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Char('c')
-                            if key
-                                .modifiers
-                                .contains(crossterm::event::KeyModifiers::CONTROL) =>
-                        {
-                            return Ok(());
-                        }
-                        // Temporary: simulate agent message for testing
-                        KeyCode::Char('r')
-                            if key
-                                .modifiers
-                                .contains(crossterm::event::KeyModifiers::CONTROL) =>
-                        {
-                            self.simulate_agent_response(&tx);
-                        }
-                        KeyCode::Char(c) => {
-                            self.enter_char(c);
-                        }
-                        KeyCode::Backspace => {
-                            self.delete_char();
-                        }
-                        KeyCode::Left => {
-                            self.move_cursor_left();
-                        }
-                        KeyCode::Right => {
-                            self.move_cursor_right();
-                        }
-                        KeyCode::Up => {
-                            self.scroll_messages_up();
-                        }
-                        KeyCode::Down => {
-                            self.scroll_messages_down();
-                        }
-                        KeyCode::Enter => {
-                            self.send_message();
-                        }
-                        _ => {}
+                    // Temporary: simulate agent message for testing
+                    if key.code == KeyCode::Char('r')
+                        && key
+                            .modifiers
+                            .contains(crossterm::event::KeyModifiers::CONTROL)
+                    {
+                        self.simulate_agent_response(&tx);
+                        continue;
+                    }
+
+                    if self.handle_key_code(key.code, key.modifiers) {
+                        return Ok(());
                     }
                 }
                 UiEvent::AgentTurnBegin => {
@@ -147,6 +124,50 @@ impl App {
         }
 
         Ok(())
+    }
+
+    /// returns true if the app should quit
+    fn handle_key_code(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        self.show_enter_tip = false;
+
+        match code {
+            KeyCode::Char('q') | KeyCode::Char('c')
+                if modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
+            {
+                return true;
+            }
+            KeyCode::Char(c) => {
+                self.enter_char(c);
+            }
+            KeyCode::Backspace => {
+                self.delete_char();
+            }
+            KeyCode::Left => {
+                self.move_cursor_left();
+            }
+            KeyCode::Right => {
+                self.move_cursor_right();
+            }
+            KeyCode::Up => {
+                self.scroll_messages_up();
+            }
+            KeyCode::Down => {
+                self.scroll_messages_down();
+            }
+            KeyCode::Enter => {
+                if modifiers.contains(crossterm::event::KeyModifiers::SHIFT)
+                    || modifiers.contains(crossterm::event::KeyModifiers::SUPER)
+                    || modifiers.contains(crossterm::event::KeyModifiers::ALT)
+                {
+                    self.send_message();
+                } else {
+                    self.enter_char('\n');
+                    self.show_enter_tip = true;
+                }
+            }
+            _ => {}
+        }
+        false
     }
 
     async fn keyboard_task(tx: mpsc::UnboundedSender<UiEvent>) {
@@ -214,10 +235,23 @@ impl App {
 
         // Set cursor position
         #[expect(clippy::cast_possible_truncation)]
+        let (cursor_x, cursor_y) = self.calculate_cursor_position();
         frame.set_cursor_position(Position::new(
-            editor_area.x + self.editor_cursor as u16 + 1,
-            editor_area.y + 1,
+            editor_area.x + cursor_x as u16 + 1,
+            editor_area.y + cursor_y as u16 + 1,
         ));
+
+        if self.show_enter_tip {
+            let tip_text = "Alt- or opt-enter to send message";
+            let tip_area = Rect {
+                x: editor_area.x + 1,
+                y: editor_area.y + editor_area.height - 1,
+                width: tip_text.len() as u16,
+                height: 1,
+            };
+            let tip_paragraph = Paragraph::new(tip_text).style(Style::default().fg(Color::Yellow));
+            frame.render_widget(tip_paragraph, tip_area);
+        }
     }
 
     // Editor methods (adapted from user-input example)
@@ -246,6 +280,7 @@ impl App {
     }
 
     fn delete_char(&mut self) {
+        self.show_enter_tip = false;
         let is_not_cursor_leftmost = self.editor_cursor != 0;
         if is_not_cursor_leftmost {
             let current_index = self.editor_cursor;
@@ -263,6 +298,23 @@ impl App {
         new_cursor_pos.clamp(0, self.editor_buffer.chars().count())
     }
 
+    fn calculate_cursor_position(&self) -> (usize, usize) {
+        let mut x = 0;
+        let mut y = 0;
+        for (i, c) in self.editor_buffer.chars().enumerate() {
+            if i == self.editor_cursor {
+                break;
+            }
+            if c == '\n' {
+                y += 1;
+                x = 0;
+            } else {
+                x += 1;
+            }
+        }
+        (x, y)
+    }
+
     // Message scrolling
     fn scroll_messages_up(&mut self) {
         self.message_scroll = self.message_scroll.saturating_sub(1);
@@ -274,6 +326,7 @@ impl App {
 
     // Send user message to message history
     fn send_message(&mut self) {
+        self.show_enter_tip = false;
         if !self.editor_buffer.is_empty() {
             self.messages
                 .push(Message::User(self.editor_buffer.clone()));
