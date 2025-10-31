@@ -26,16 +26,24 @@ enum UiEvent {
     AgentTurnEnd,
 }
 
+/// A message in the conversation history
+#[derive(Debug, Clone)]
+enum Message {
+    User(String),
+    Agent(String),
+}
+
 /// Application state
 struct App {
-    /// Agent messages history
-    agent_messages: Vec<String>,
-    /// Current agent message being built up from chunks
+    /// Conversation history (user and agent messages in chronological order)
+    messages: Vec<Message>,
+    /// Scroll position in messages
+    message_scroll: usize,
+
+    /// Current agent message being built up (while turn is in progress)
     current_agent_message: String,
     /// Is agent currently thinking
     is_thinking: bool,
-    /// Scroll position in agent messages
-    agent_scroll: usize,
 
     /// Editor buffer
     editor_buffer: String,
@@ -48,10 +56,10 @@ struct App {
 impl App {
     fn new() -> Self {
         Self {
-            agent_messages: Vec::new(),
+            messages: Vec::new(),
+            message_scroll: 0,
             current_agent_message: String::new(),
             is_thinking: false,
-            agent_scroll: 0,
             editor_buffer: String::new(),
             editor_cursor: 0,
             editor_scroll: 0,
@@ -63,17 +71,7 @@ impl App {
         let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
 
         // Spawn keyboard reader task
-        let keyboard_tx = tx.clone();
-        tokio::spawn(async move {
-            let mut events = EventStream::new();
-            while let Some(Ok(event)) = events.next().await {
-                if let Event::Key(key) = event {
-                    if keyboard_tx.send(UiEvent::KeyPress(key)).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
+        tokio::spawn(Self::keyboard_task(tx.clone()));
 
         // Main actor loop: render, then receive events and update state
         loop {
@@ -105,7 +103,7 @@ impl App {
                                 .modifiers
                                 .contains(crossterm::event::KeyModifiers::CONTROL) =>
                         {
-                            self.simulate_agent_response();
+                            self.simulate_agent_response(&tx);
                         }
                         KeyCode::Char(c) => {
                             self.enter_char(c);
@@ -120,10 +118,10 @@ impl App {
                             self.move_cursor_right();
                         }
                         KeyCode::Up => {
-                            self.scroll_agent_up();
+                            self.scroll_messages_up();
                         }
                         KeyCode::Down => {
-                            self.scroll_agent_down();
+                            self.scroll_messages_down();
                         }
                         KeyCode::Enter => {
                             self.send_message();
@@ -140,8 +138,8 @@ impl App {
                 UiEvent::AgentTurnEnd => {
                     self.is_thinking = false;
                     if !self.current_agent_message.is_empty() {
-                        self.agent_messages
-                            .push(format!("Agent: {}", self.current_agent_message));
+                        self.messages
+                            .push(Message::Agent(self.current_agent_message.clone()));
                         self.current_agent_message.clear();
                     }
                 }
@@ -151,34 +149,48 @@ impl App {
         Ok(())
     }
 
+    async fn keyboard_task(tx: mpsc::UnboundedSender<UiEvent>) {
+        let mut events = EventStream::new();
+        while let Some(Ok(event)) = events.next().await {
+            if let Event::Key(key) = event {
+                if tx.send(UiEvent::KeyPress(key)).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
     fn render(&self, frame: &mut Frame) {
         let layout = Layout::vertical([
-            Constraint::Percentage(66), // Agent messages pane (2/3)
+            Constraint::Percentage(66), // Messages pane (2/3)
             Constraint::Percentage(34), // Editor pane (1/3)
         ]);
-        let [agent_area, editor_area] = frame.area().layout(&layout);
+        let [messages_area, editor_area] = frame.area().layout(&layout);
 
-        // Render agent messages
+        // Render message history
         let mut message_lines = Vec::new();
-        for (i, msg) in self.agent_messages.iter().enumerate() {
-            message_lines.push(Line::from(Span::raw(msg)));
-            if i < self.agent_messages.len() - 1 {
+        for (i, msg) in self.messages.iter().enumerate() {
+            let line = match msg {
+                Message::User(text) => Line::from(Span::raw(format!("You: {}", text))),
+                Message::Agent(text) => Line::from(Span::raw(format!("Agent: {}", text))),
+            };
+            message_lines.push(line);
+            if i < self.messages.len() - 1 {
                 message_lines.push(Line::from(""));
             }
         }
 
-        // Add current message being streamed
+        // Add current agent state (if any)
         if !self.current_agent_message.is_empty() {
             if !message_lines.is_empty() {
                 message_lines.push(Line::from(""));
             }
             message_lines.push(Line::from(Span::styled(
-                &self.current_agent_message,
+                format!("Agent: {}", self.current_agent_message),
                 Style::default().fg(Color::Yellow),
             )));
         }
 
-        // Add thinking indicator
         if self.is_thinking {
             if !message_lines.is_empty() {
                 message_lines.push(Line::from(""));
@@ -189,10 +201,10 @@ impl App {
             )));
         }
 
-        let agent_paragraph = Paragraph::new(message_lines)
-            .block(Block::bordered().title("Agent Messages"))
-            .scroll((self.agent_scroll as u16, 0));
-        frame.render_widget(agent_paragraph, agent_area);
+        let messages_paragraph = Paragraph::new(message_lines)
+            .block(Block::bordered().title("Messages"))
+            .scroll((self.message_scroll as u16, 0));
+        frame.render_widget(messages_paragraph, messages_area);
 
         // Render editor
         let editor_paragraph = Paragraph::new(self.editor_buffer.as_str())
@@ -251,38 +263,36 @@ impl App {
         new_cursor_pos.clamp(0, self.editor_buffer.chars().count())
     }
 
-    // Agent message scrolling
-    fn scroll_agent_up(&mut self) {
-        self.agent_scroll = self.agent_scroll.saturating_sub(1);
+    // Message scrolling
+    fn scroll_messages_up(&mut self) {
+        self.message_scroll = self.message_scroll.saturating_sub(1);
     }
 
-    fn scroll_agent_down(&mut self) {
-        self.agent_scroll = self.agent_scroll.saturating_add(1);
+    fn scroll_messages_down(&mut self) {
+        self.message_scroll = self.message_scroll.saturating_add(1);
     }
 
-    // Send user message to agent messages pane
+    // Send user message to message history
     fn send_message(&mut self) {
         if !self.editor_buffer.is_empty() {
-            self.agent_messages
-                .push(format!("You: {}", self.editor_buffer));
+            self.messages
+                .push(Message::User(self.editor_buffer.clone()));
             self.editor_buffer.clear();
             self.editor_cursor = 0;
         }
     }
 
     // Test helper to simulate agent response
-    fn simulate_agent_response(&mut self) {
-        if self.is_thinking {
-            // End thinking, complete message
-            self.is_thinking = false;
-            if !self.current_agent_message.is_empty() {
-                self.agent_messages.push(self.current_agent_message.clone());
-                self.current_agent_message.clear();
-            }
+    fn simulate_agent_response(&mut self, tx: &mpsc::UnboundedSender<UiEvent>) {
+        if !self.is_thinking {
+            tx.send(UiEvent::AgentTurnBegin).expect("ui channel open");
+        } else if self.current_agent_message.is_empty() {
+            tx.send(UiEvent::AgentMessageChunk(
+                "Simulated agent response".to_string(),
+            ))
+            .expect("ui channel open")
         } else {
-            // Start thinking and begin new message
-            self.is_thinking = true;
-            self.current_agent_message = "This is a simulated agent response".to_string();
+            tx.send(UiEvent::AgentTurnEnd).expect("ui channel open")
         }
     }
 }
