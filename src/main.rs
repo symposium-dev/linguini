@@ -296,3 +296,6 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod app_tests;
